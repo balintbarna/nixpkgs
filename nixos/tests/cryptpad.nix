@@ -62,6 +62,8 @@ in
   };
 
   nodes.machine = {
+    # node processes + headless firefox OOM the default 1 GiB VM
+    virtualisation.memorySize = 2048;
     environment.systemPackages = [
       pkgs.firefox-unwrapped
     ];
@@ -69,8 +71,39 @@ in
       enable = true;
       configureNginx = true;
       settings = {
-        httpUnsafeOrigin = "https://cryptpad.localhost";
-        httpSafeOrigin = "https://cryptpad-sandbox.localhost";
+        # keep the worker pools small for the test VM
+        maxWorkers = {
+          core = 1;
+          http = 1;
+          storage = 1;
+          storage-http = 1;
+        };
+      };
+      infra = {
+        public = {
+          origin = "https://cryptpad.localhost";
+          sandboxOrigin = "https://cryptpad-sandbox.localhost";
+        };
+        # non-default ports to check that the generated infra.js is honored
+        front = [
+          {
+            host = "127.0.0.1";
+            port = 3110;
+          }
+        ];
+        core = [
+          {
+            host = "127.0.0.1";
+            port = 3120;
+          }
+        ];
+        storage = [
+          {
+            host = "127.0.0.1";
+            port = 3130;
+            wsPort = 3140;
+          }
+        ];
       };
     };
     services.nginx = {
@@ -89,6 +122,11 @@ in
     machine.wait_for_unit("cryptpad.service")
     machine.wait_for_unit("nginx.service")
     machine.wait_for_open_port(3000)
+    # internal topology nodes from the generated infra.js
+    machine.wait_for_open_port(3110)
+    machine.wait_for_open_port(3120)
+    machine.wait_for_open_port(3130)
+    machine.wait_for_open_port(3140)
 
     # test home page
     machine.succeed("curl --fail https://cryptpad.localhost -o /tmp/cryptpad_home.html")

@@ -26,7 +26,7 @@
 }:
 
 let
-  version = "2026.10.0";
+  version = "2026.10.2";
   # nix version of install-office.sh
   # a later version could rebuild from sdkjs/web-apps as per
   # https://github.com/cryptpad/onlyoffice-builds/blob/main/build.sh
@@ -185,14 +185,14 @@ buildNpmPackage {
     owner = "cryptpad";
     repo = "cryptpad";
     tag = version;
-    hash = "sha256-wrF1Cyrqvq0OvrW7YUmrv3D3SEPYSkWG4APCZmin1PU=";
+    hash = "sha256-XPS1No8atTssWfeLnyGrScDSIYGUOcp0RO287EdT1sQ=";
     # case-insensitive file results in different hash on darwin, delete to avoid collision
     postFetch = ''
       find $out -iname "funding.json" -delete
     '';
   };
 
-  npmDepsHash = "sha256-QNI/nkF0Mkzh3I9inB2h1qoowyohPTy833WK7UgC+0A=";
+  npmDepsHash = "sha256-fz0CUOx4bA5lxVm3ljaQwuvRxEGlfmyHwr6y9aw89js=";
   npmDepsFetcherVersion = 2;
 
   nativeBuildInputs = [

@@ -16,19 +16,132 @@ let
     types
     ;
 
-  # The Cryptpad configuration file isn't JSON, but a JavaScript source file that assigns a JSON value
-  # to a variable.
+  # cryptpad >= 2026.10.0 splits its config into config.js (CRYPTPAD_CONFIG)
+  # and infra.js (CRYPTPAD_CONFIG_INFRA). Drop nulls recursively: an explicit
+  # null crashes the server ("maxWorkers": null passes its typeof === 'object'
+  # check). Lists keep their structure: node indices are significant.
+  filterNulls =
+    x:
+    if lib.isAttrs x then
+      lib.mapAttrs (_: filterNulls) (lib.filterAttrs (_: v: v != null) x)
+    else if lib.isList x then
+      map filterNulls x
+    else
+      x;
+
   cryptpadConfigFile = builtins.toFile "cryptpad_config.js" ''
-    module.exports = ${builtins.toJSON cfg.settings}
+    module.exports = ${builtins.toJSON (filterNulls cfg.settings)}
   '';
 
-  # Derive domain names for Nginx configuration from Cryptpad configuration
-  mainDomain = strings.removePrefix "https://" cfg.settings.httpUnsafeOrigin;
-  sandboxDomain =
-    if cfg.settings.httpSafeOrigin == null then
-      mainDomain
-    else
-      strings.removePrefix "https://" cfg.settings.httpSafeOrigin;
+  origin = cfg.infra.public.origin;
+  # new URL() throws on a missing sandboxOrigin; default to the main origin
+  sandboxOrigin =
+    if cfg.infra.public.sandboxOrigin == null then origin else cfg.infra.public.sandboxOrigin;
+
+  cryptpadInfraFile = builtins.toFile "cryptpad_infra.js" ''
+    module.exports = ${builtins.toJSON infraConfig}
+  '';
+
+  infraConfig = filterNulls (
+    cfg.infra
+    // {
+      public = cfg.infra.public // {
+        inherit sandboxOrigin;
+      };
+    }
+  );
+
+  mainDomain = strings.removePrefix "https://" origin;
+  sandboxDomain = strings.removePrefix "https://" sandboxOrigin;
+
+  # nodes with an url are hosted elsewhere
+  localNodes = builtins.filter (node: node.url == null) (
+    cfg.infra.front ++ cfg.infra.core ++ cfg.infra.storage
+  );
+
+  loopbackAddresses = [
+    "127.0.0.1"
+    "::1"
+    "localhost"
+  ];
+
+  bindPorts = lib.unique (
+    [
+      cfg.infra.public.httpPort
+    ]
+    ++ lib.optional (cfg.infra.public.httpSafePort != null) cfg.infra.public.httpSafePort
+    ++ map (node: node.port) localNodes
+    ++ lib.concatMap (node: lib.optional (node.wsPort != null) node.wsPort) localNodes
+  );
+
+  workerCount = types.oneOf [
+    types.ints.unsigned
+    # upstream accepts the string "default" to use all available cores
+    types.str
+  ];
+
+  nodeType = types.submodule {
+    freeformType = (pkgs.formats.json { }).type;
+    options = {
+      host = mkOption {
+        type = types.str;
+        description = "Address on which this node listens.";
+      };
+      port = mkOption {
+        type = types.port;
+        description = "Port on which this node listens.";
+      };
+      wsPort = mkOption {
+        type = types.nullOr types.port;
+        default = null;
+        description = "Optional internal websocket port (used by storage nodes).";
+      };
+      url = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          Optional URL of this node if it is hosted on a different machine.
+          Nodes with an url set are not bound locally.
+        '';
+      };
+      serverId = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Only useful in multi-server cases.";
+      };
+    };
+  };
+
+  movedSettings = [
+    {
+      old = "httpUnsafeOrigin";
+      new = "infra.public.origin";
+    }
+    {
+      old = "httpSafeOrigin";
+      new = "infra.public.sandboxOrigin";
+    }
+    {
+      old = "httpAddress";
+      new = "infra.public.httpHost";
+    }
+    {
+      old = "httpPort";
+      new = "infra.public.httpPort";
+    }
+    {
+      old = "httpSafePort";
+      new = "infra.public.httpSafePort";
+    }
+    {
+      old = "externalWebsocketURL";
+      new = "infra.public.externalWebsocketURL";
+    }
+    {
+      old = "fileHost";
+      new = "infra.public.fileHost";
+    }
+  ];
 
 in
 {
@@ -50,45 +163,18 @@ in
 
     settings = mkOption {
       description = ''
-        Cryptpad configuration settings.
+        Cryptpad configuration settings, written to `config.js` and passed to
+        the server through `CRYPTPAD_CONFIG`.
         See <https://github.com/cryptpad/cryptpad/blob/main/config/config.example.js> for a more extensive
         reference documentation.
+        Network-related settings (origins, listening address, ports and server
+        topology) live in {option}`services.cryptpad.infra` since cryptpad 2026.10.0.
+        Keys set to null are omitted from the generated configuration.
         Test your deployed instance through `https://<domain>/checkup/`.
       '';
       type = types.submodule {
         freeformType = (pkgs.formats.json { }).type;
         options = {
-          httpUnsafeOrigin = mkOption {
-            type = types.str;
-            example = "https://cryptpad.example.com";
-            default = "";
-            description = "This is the URL that users will enter to load your instance";
-          };
-          httpSafeOrigin = mkOption {
-            type = types.nullOr types.str;
-            example = "https://cryptpad-ui.example.com. Apparently optional but recommended.";
-            description = "Cryptpad sandbox URL";
-          };
-          httpAddress = mkOption {
-            type = types.str;
-            default = "127.0.0.1";
-            description = "Address on which the Node.js server should listen";
-          };
-          httpPort = mkOption {
-            type = types.port;
-            default = 3000;
-            description = "Port on which the Node.js server should listen";
-          };
-          websocketPort = mkOption {
-            type = types.port;
-            default = 3003;
-            description = "Port for the websocket that needs to be separate";
-          };
-          maxWorkers = mkOption {
-            type = types.nullOr types.int;
-            default = null;
-            description = "Number of child processes, defaults to number of cores available";
-          };
           adminKeys = mkOption {
             type = types.listOf types.str;
             default = [ ];
@@ -124,13 +210,225 @@ in
               setting in the admin panel.
             '';
           };
+          maxWorkers = mkOption {
+            type = types.nullOr (
+              types.oneOf [
+                types.int
+                (types.attrsOf workerCount)
+              ]
+            );
+            default = null;
+            description = ''
+              Maximum number of worker processes per node type, as an attribute set
+              keyed by node type. The keys read by the server are `core`, `http`,
+              `storage` and `storage-http` (note that upstream's config.example.js
+              mistakenly lists `http-storage`). Defaults to 2 per node type when
+              unset; set a node type to the string `"default"` to use all available
+              cores.
+              The integer form used before cryptpad 2026.10.0 is no longer
+              supported and rejected by an assertion.
+            '';
+            example = lib.literalExpression ''
+              {
+                core = 2;
+                http = 4;
+                storage = 2;
+                storage-http = 2;
+              }
+            '';
+          };
+          maxJobs = mkOption {
+            type = types.nullOr (types.attrsOf workerCount);
+            default = null;
+            description = ''
+              Maximum queue size per worker, as an attribute set keyed by node type
+              (same keys as {option}`services.cryptpad.settings.maxWorkers`).
+              Defaults to 10 per node type when unset.
+            '';
+            example = lib.literalExpression ''
+              {
+                core = 10;
+                http = 10;
+                storage = 10;
+                storage-http = 10;
+              }
+            '';
+          };
         };
       };
+      default = { };
+    };
+
+    infra = mkOption {
+      description = ''
+        Cryptpad infrastructure configuration, written to `infra.js` and passed
+        to the server through `CRYPTPAD_CONFIG_INFRA`.
+        See <https://github.com/cryptpad/cryptpad/blob/main/config/infra.example.js>
+        for a more extensive reference documentation.
+        This covers the public origins of the instance, the listening address
+        and port of the HTTP server, and the internal server topology
+        (front, core and storage nodes). Keys set to null are omitted from the
+        generated configuration.
+      '';
+      type = types.submodule {
+        freeformType = (pkgs.formats.json { }).type;
+        options = {
+          public = mkOption {
+            description = "Public origins and listening address of the instance.";
+            type = types.submodule {
+              freeformType = (pkgs.formats.json { }).type;
+              options = {
+                origin = mkOption {
+                  type = types.str;
+                  example = "https://cryptpad.example.com";
+                  description = ''
+                    Public URL of the instance (used for Content-Security-Policy).
+                    This is what users will enter to load your instance.
+                  '';
+                };
+                sandboxOrigin = mkOption {
+                  type = types.nullOr types.str;
+                  default = null;
+                  example = "https://cryptpad-sandbox.example.com";
+                  description = ''
+                    URL of the sandbox domain. Apparently optional but recommended.
+                    Defaults to the main origin when unset, which disables the
+                    separate sandbox domain.
+                  '';
+                };
+                httpHost = mkOption {
+                  type = types.str;
+                  default = "127.0.0.1";
+                  description = "Address on which the Node.js HTTP server should listen";
+                };
+                httpPort = mkOption {
+                  type = types.port;
+                  default = 3000;
+                  description = ''
+                    Port on which the Node.js HTTP server should listen.
+                    Since cryptpad 2026.10.0 the websocket endpoint
+                    (`/cryptpad_websocket`) is served on this port as well.
+                  '';
+                };
+                httpSafePort = mkOption {
+                  type = types.nullOr types.port;
+                  default = null;
+                  description = ''
+                    Optional separate port serving the sandbox origin. Only needed
+                    when the main and sandbox origins share the same hostname.
+                  '';
+                };
+                externalWebsocketURL = mkOption {
+                  type = types.nullOr types.str;
+                  default = null;
+                  description = "Optional API server URL if hosted on a different domain (ws and http)";
+                };
+                fileHost = mkOption {
+                  type = types.nullOr types.str;
+                  default = null;
+                  description = "Optional URL of the server hosting file uploads";
+                };
+              };
+            };
+            default = { };
+          };
+          front = mkOption {
+            type = types.listOf nodeType;
+            default = [
+              {
+                host = "127.0.0.1";
+                port = 3010;
+              }
+            ];
+            description = ''
+              Front nodes, serving the public HTTP and websocket traffic.
+              Add or remove nodes depending on the load of your instance.
+              Overlaps in host/port lead to a server start failure.
+            '';
+          };
+          core = mkOption {
+            type = types.listOf nodeType;
+            default = [
+              {
+                host = "127.0.0.1";
+                port = 3020;
+              }
+            ];
+            description = ''
+              Core nodes, providing the internal websocket channel between all
+              nodes. Add or remove nodes depending on the load of your instance.
+            '';
+          };
+          storage = mkOption {
+            type = types.listOf nodeType;
+            default = [
+              {
+                host = "127.0.0.1";
+                port = 3030;
+                wsPort = 3040;
+              }
+            ];
+            description = ''
+              Storage nodes, serving blob, block, etc. `wsPort` is the internal
+              websocket between storage nodes. Add or remove nodes depending on
+              the load of your instance.
+            '';
+          };
+        };
+      };
+      default = { };
     };
   };
 
   config = mkIf cfg.enable (mkMerge [
     {
+      assertions = [
+        {
+          assertion = !(builtins.isInt cfg.settings.maxWorkers);
+          message = ''
+            services.cryptpad.settings.maxWorkers: the integer form is no longer
+            supported since cryptpad 2026.10.0; use an attribute set keyed by
+            node type instead, for example { http = 4; }.
+          '';
+        }
+        {
+          assertion = !(builtins.hasAttr "websocketPort" cfg.settings);
+          message = ''
+            services.cryptpad.settings.websocketPort was removed in cryptpad
+            2026.10.0: the websocket endpoint is now served on
+            services.cryptpad.infra.public.httpPort.
+          '';
+        }
+        # upstream derives httpSafePort from the sandbox origin; if it equals
+        # httpPort the http node dies with EADDRINUSE (upstream bug)
+        {
+          assertion = sandboxOrigin != origin || builtins.match ".*://[^/:]+:[0-9]+.*" origin == null;
+          message = ''
+            services.cryptpad.infra.public.origin carries an explicit port
+            while the sandbox origin defaults to it: the server would derive
+            httpSafePort equal to httpPort and fail to start with
+            EADDRINUSE. Set services.cryptpad.infra.public.sandboxOrigin
+            explicitly, or remove the port from the origin URL.
+          '';
+        }
+        {
+          assertion =
+            cfg.infra.public.httpSafePort == null || cfg.infra.public.httpSafePort != cfg.infra.public.httpPort;
+          message = ''
+            services.cryptpad.infra.public.httpSafePort must differ from
+            services.cryptpad.infra.public.httpPort, otherwise the server
+            fails to start with EADDRINUSE.
+          '';
+        }
+      ]
+      ++ map (moved: {
+        assertion = !(builtins.hasAttr moved.old cfg.settings);
+        message = ''
+          services.cryptpad.settings.${moved.old} moved to
+          services.cryptpad.${moved.new} in cryptpad 2026.10.0.
+        '';
+      }) movedSettings;
+
       systemd.services.cryptpad = {
         description = "Cryptpad service";
         wantedBy = [ "multi-user.target" ];
@@ -138,6 +436,7 @@ in
         serviceConfig = {
           BindReadOnlyPaths = [
             cryptpadConfigFile
+            cryptpadInfraFile
             # apparently needs proc for workers management
             "/proc"
             "/dev/urandom"
@@ -145,6 +444,7 @@ in
           DynamicUser = true;
           Environment = [
             "CRYPTPAD_CONFIG=${cryptpadConfigFile}"
+            "CRYPTPAD_CONFIG_INFRA=${cryptpadInfraFile}"
             "HOME=%S/cryptpad"
           ];
           ExecStart = lib.getExe cfg.package;
@@ -185,10 +485,7 @@ in
           RestrictRealtime = true;
           RestrictSUIDSGID = true;
           RuntimeDirectoryMode = "700";
-          SocketBindAllow = [
-            "tcp:${toString cfg.settings.httpPort}"
-            "tcp:${toString cfg.settings.websocketPort}"
-          ];
+          SocketBindAllow = map (port: "tcp:${toString port}") bindPorts;
           SocketBindDeny = [ "any" ];
           StateDirectoryMode = "0700";
           SystemCallArchitectures = "native";
@@ -219,10 +516,8 @@ in
     (mkIf
       (
         cfg.settings.blockDailyCheck
-        && (builtins.elem cfg.settings.httpAddress [
-          "127.0.0.1"
-          "::1"
-        ])
+        && (builtins.elem cfg.infra.public.httpHost loopbackAddresses)
+        && (builtins.all (node: builtins.elem node.host loopbackAddresses) localNodes)
       )
       {
         systemd.services.cryptpad = {
@@ -250,17 +545,14 @@ in
     (mkIf cfg.configureNginx {
       assertions = [
         {
-          assertion = cfg.settings.httpUnsafeOrigin != "";
-          message = "services.cryptpad.settings.httpUnsafeOrigin is required";
-        }
-        {
-          assertion = strings.hasPrefix "https://" cfg.settings.httpUnsafeOrigin;
-          message = "services.cryptpad.settings.httpUnsafeOrigin must start with https://";
+          assertion = strings.hasPrefix "https://" origin;
+          message = "services.cryptpad.infra.public.origin must start with https://";
         }
         {
           assertion =
-            cfg.settings.httpSafeOrigin == null || strings.hasPrefix "https://" cfg.settings.httpSafeOrigin;
-          message = "services.cryptpad.settings.httpSafeOrigin must start with https:// (or be unset)";
+            cfg.infra.public.sandboxOrigin == null
+            || strings.hasPrefix "https://" cfg.infra.public.sandboxOrigin;
+          message = "services.cryptpad.infra.public.sandboxOrigin must start with https:// (or be unset)";
         }
       ];
       services.nginx = {
@@ -273,17 +565,20 @@ in
         virtualHosts = mkMerge [
           {
             "${mainDomain}" = {
-              serverAliases = lib.optionals (cfg.settings.httpSafeOrigin != null) [ sandboxDomain ];
+              serverAliases = lib.optionals (
+                cfg.infra.public.sandboxOrigin != null && sandboxDomain != mainDomain
+              ) [ sandboxDomain ];
               enableACME = lib.mkDefault true;
               forceSSL = true;
               locations."/" = {
-                proxyPass = "http://${cfg.settings.httpAddress}:${toString cfg.settings.httpPort}";
+                proxyPass = "http://${cfg.infra.public.httpHost}:${toString cfg.infra.public.httpPort}";
                 extraConfig = ''
                   client_max_body_size 150m;
                 '';
               };
+              # websocket moved to httpPort in 2026.10.0
               locations."/cryptpad_websocket" = {
-                proxyPass = "http://${cfg.settings.httpAddress}:${toString cfg.settings.websocketPort}";
+                proxyPass = "http://${cfg.infra.public.httpHost}:${toString cfg.infra.public.httpPort}";
                 proxyWebsockets = true;
               };
             };
